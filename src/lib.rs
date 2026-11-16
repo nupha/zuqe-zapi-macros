@@ -102,7 +102,7 @@ pub fn zq_module(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `class_def() -> &'static ZqClassDef`
 /// - `register(ZqCtx) -> Result<(), ZqError>`
 /// - `new_instance(ZqCtx, payload) -> Result<ZqValue, ZqError>` (with payload)
-/// - `payload(ZqCtx, val) / payload_mut(...)` (with payload)
+/// - `with_payload(val, f) / with_payload_mut(val, f)` (with payload; `payload`/`payload_mut` deprecated)
 ///
 /// `name` is the JS class name (defaults to the struct name); `payload`
 /// optionally names the struct holding per-instance state. A class without

@@ -147,6 +147,12 @@ pub(super) fn expand_class(
                 if opaque.is_null() {
                     return;
                 }
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    !::zuqe_zapi::__private::is_borrowed(opaque),
+                    "GC traced a payload while it was borrowed"
+                );
+
                 let payload = unsafe { &*(opaque as *const #payload) };
                 let mut ctx = unsafe { ::zuqe_zapi::ZqGcTraceCtx::from(gcx) };
                 ::zuqe_zapi::ZqGcTrace::trace(payload, &mut ctx);
@@ -168,8 +174,45 @@ pub(super) fn expand_class(
                 }
             };
             let accessors = quote! {
+                /// Accesses the payload of a class instance immutably within a closure.
+                /// The reference cannot escape the closure.
+                pub fn with_payload<R>(
+                    val: ::zuqe_zapi::ZqValue<'_>,
+                    f: impl for<'x> FnOnce(&'x #payload) -> R,
+                ) -> Option<R> {
+                    unsafe {
+                        let p = ::zuqe_zapi::__private::get_object_payload_ptr(val);
+                        if p.is_null() {
+                            None
+                        } else {
+                            #[cfg(debug_assertions)]
+                            let _guard = ::zuqe_zapi::__private::BorrowGuard::new(p);
+                            Some(f(&*(p as *const #payload)))
+                        }
+                    }
+                }
+
+                /// Accesses the payload of a class instance mutably within a closure.
+                /// The reference cannot escape the closure.
+                pub fn with_payload_mut<R>(
+                    val: ::zuqe_zapi::ZqValue<'_>,
+                    f: impl for<'x> FnOnce(&'x mut #payload) -> R,
+                ) -> Option<R> {
+                    unsafe {
+                        let p = ::zuqe_zapi::__private::get_object_payload_ptr(val);
+                        if p.is_null() {
+                            None
+                        } else {
+                            #[cfg(debug_assertions)]
+                            let _guard = ::zuqe_zapi::__private::BorrowGuard::new(p);
+                            Some(f(&mut *(p as *mut #payload)))
+                        }
+                    }
+                }
+
                 /// Returns the payload of a class instance.
-                pub fn payload<'a>(
+                #[deprecated(note = "use with_payload/with_payload_mut instead")]
+                pub unsafe fn payload<'a>(
                     _ctx: ::zuqe_zapi::ZqCtx<'a>,
                     val: ::zuqe_zapi::ZqValue<'a>,
                 ) -> Option<&'a #payload> {
@@ -184,7 +227,8 @@ pub(super) fn expand_class(
                 }
 
                 /// Returns the payload of a class instance, mutably.
-                pub fn payload_mut<'a>(
+                #[deprecated(note = "use with_payload/with_payload_mut instead")]
+                pub unsafe fn payload_mut<'a>(
                     _ctx: ::zuqe_zapi::ZqCtx<'a>,
                     val: ::zuqe_zapi::ZqValue<'a>,
                 ) -> Option<&'a mut #payload> {
@@ -210,11 +254,23 @@ pub(super) fn expand_class(
                     val: ::zuqe_zapi::ZqValue<'a>,
                 ) -> Option<::std::boxed::Box<#payload>> {
                     unsafe {
-                        let p = ::zuqe_zapi::__private::take_object_payload_ptr(val);
+                        let p = ::zuqe_zapi::__private::get_object_payload_ptr(val);
                         if p.is_null() {
                             None
                         } else {
-                            Some(::std::boxed::Box::from_raw(p as *mut #payload))
+                            #[cfg(debug_assertions)]
+                            {
+                                debug_assert!(
+                                    !::zuqe_zapi::__private::is_borrowed(p),
+                                    "take_payload called while payload was borrowed"
+                                );
+                            }
+                            let p = ::zuqe_zapi::__private::take_object_payload_ptr(val);
+                            if p.is_null() {
+                                None
+                            } else {
+                                Some(::std::boxed::Box::from_raw(p as *mut #payload))
+                            }
                         }
                     }
                 }
