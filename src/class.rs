@@ -16,6 +16,8 @@ pub(super) struct ClassArgs {
     pub(super) extends: Option<Path>,
     /// A `&'static [ZqMemberDef]` whose members join the prototype.
     pub(super) prototype_members: Option<Path>,
+    /// Rust hook for calling an instance as a function: `instance_call = path`.
+    pub(super) instance_call: Option<Path>,
 }
 
 fn parse_class_args(args: &Punctuated<Meta, Token![,]>) -> syn::Result<ClassArgs> {
@@ -25,6 +27,7 @@ fn parse_class_args(args: &Punctuated<Meta, Token![,]>) -> syn::Result<ClassArgs
         payload_no_gc: false,
         extends: None,
         prototype_members: None,
+        instance_call: None,
     };
     for meta in args {
         match meta {
@@ -68,13 +71,24 @@ fn parse_class_args(args: &Punctuated<Meta, Token![,]>) -> syn::Result<ClassArgs
                 };
                 out.prototype_members = Some(p.path.clone());
             }
+            Meta::NameValue(nv) if nv.path.is_ident("instance_call") => {
+                let Expr::Path(p) = &nv.value else {
+                    return Err(Error::new_spanned(
+                        &nv.value,
+                        "`instance_call` must be a path to a \
+                         `fn(ZqCtx, ZqCallInfo) -> Result<ZqValue, ZqError>`",
+                    ));
+                };
+                out.instance_call = Some(p.path.clone());
+            }
             Meta::Path(p) if p.is_ident("payload_no_gc") => {
                 out.payload_no_gc = true;
             }
             other => {
                 return Err(Error::new_spanned(
                     other,
-                    "expected `name`, `payload`, `payload_no_gc`, `extends` or `prototype_members`",
+                    "expected `name`, `payload`, `payload_no_gc`, `extends`, \
+                     `prototype_members` or `instance_call`",
                 ));
             }
         }
@@ -313,8 +327,35 @@ pub(super) fn expand_class(
         quote! { ::core::option::Option::None }
     };
 
+    // `instance_call = path`: a Rust hook for `instance(...)`. The trampoline
+    // adapts the raw FFI info into the safe `(ZqCtx, ZqCallInfo)` pair.
+    let (instance_call_item, instance_call_field) = match &parsed.instance_call {
+        Some(path) => {
+            let tramp = format_ident!("__zq_class_instance_call_{}", ty);
+            let item = quote! {
+                #[doc(hidden)]
+                #[allow(non_snake_case)]
+                unsafe extern "C" fn #tramp(
+                    __env: ::zuqe_zapi::__private::ZqRawCtx,
+                    __info: *mut ::zuqe_zapi::ffi::ZqCallInfoS,
+                ) -> ::zuqe_zapi::__private::ZqRawValue {
+                    let __ctx = unsafe { ::zuqe_zapi::ZqCtx::from(__env) };
+                    let __cc = ::zuqe_zapi::ZqCallInfo::new(__info);
+                    match #path(__ctx, __cc) {
+                        Ok(__v) => __v.raw(),
+                        Err(_) => ::zuqe_zapi::ZqValue::exception_value(),
+                    }
+                }
+            };
+            (item, quote! { ::core::option::Option::Some(#tramp) })
+        }
+        None => (quote! {}, quote! { ::core::option::Option::None }),
+    };
+
     Ok(quote! {
         #st
+
+        #instance_call_item
 
         #[doc(hidden)]
         #[allow(non_snake_case)]
@@ -337,12 +378,12 @@ pub(super) fn expand_class(
             finalize: Some(#finalize),
             gc_trace: #gc_trace_field,
             call: #ctor_sym,
-            has_instance: None,
             call_arity: 0,
             proto_entries: #proto_entries_sym.as_ptr(),
             proto_entries_len: #proto_entries_sym.len(),
             static_entries: #static_entries_sym.as_ptr(),
             static_entries_len: #static_entries_sym.len(),
+            instance_call: #instance_call_field,
         };
 
         // A class always contributes exactly one field, but it publishes through
