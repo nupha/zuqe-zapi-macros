@@ -68,6 +68,10 @@ pub fn zq_export(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// `name` is a decorative module label (host identity is the dylib URL).
 ///
+/// `version = "1.2.3"` sets the module's informational semantic version,
+/// reported as `ZqModuleInfo.module_version` (default: the extension crate's
+/// `CARGO_PKG_VERSION`). It is for diagnostics only, never for compatibility.
+///
 /// `finalize = my_fn` optionally registers a runtime-finalize hook
 /// `fn(*mut ZqRuntime)`, called once per runtime that imported this module when
 /// that runtime is torn down. Use it to release runtime-scoped native state
@@ -422,6 +426,9 @@ fn expand_export(
 
 struct ModuleArgs {
     name: Option<String>,
+    /// Informational semantic version (`version = "1.2.3"`); defaults to the
+    /// extension crate's `CARGO_PKG_VERSION`.
+    version: Option<String>,
     /// Inline list `exports = [a, b, c]` (each item exposes `::item() -> ZqFieldDef`).
     exports: Vec<Path>,
     /// Named slice `exports = MY_EXPORTS` (a `const`/`static` `[ZqFieldDef; _]`),
@@ -448,6 +455,7 @@ fn parse_path_list(expr: &Expr) -> syn::Result<Vec<Path>> {
 fn parse_module_args(args: &Punctuated<Meta, Token![,]>) -> syn::Result<ModuleArgs> {
     let mut out = ModuleArgs {
         name: None,
+        version: None,
         exports: Vec::new(),
         exports_named: None,
         finalize: None,
@@ -465,6 +473,18 @@ fn parse_module_args(args: &Punctuated<Meta, Token![,]>) -> syn::Result<ModuleAr
                     ));
                 };
                 out.name = Some(s.value());
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("version") => {
+                let Expr::Lit(ExprLit {
+                    lit: Lit::Str(s), ..
+                }) = &nv.value
+                else {
+                    return Err(Error::new_spanned(
+                        &nv.value,
+                        "`version` must be a string literal",
+                    ));
+                };
+                out.version = Some(s.value());
             }
             Meta::NameValue(nv) if nv.path.is_ident("exports") => match &nv.value {
                 Expr::Array(_) => out.exports = parse_path_list(&nv.value)?,
@@ -488,7 +508,7 @@ fn parse_module_args(args: &Punctuated<Meta, Token![,]>) -> syn::Result<ModuleAr
             other => {
                 return Err(Error::new_spanned(
                     other,
-                    "expected `name`, `exports`, or `finalize`",
+                    "expected `name`, `version`, `exports`, or `finalize`",
                 ));
             }
         }
@@ -530,6 +550,22 @@ fn expand_module(
             quote! { #lit.as_ptr() as *const ::core::ffi::c_char }
         }
         None => quote! { ::core::ptr::null() },
+    };
+
+    // Informational semantic version: an explicit `version = "..."`, or the
+    // extension crate's own `CARGO_PKG_VERSION` resolved where the macro
+    // expands (the consumer crate, not this proc-macro crate).
+    let module_version_ptr = match &parsed.version {
+        Some(v) => {
+            let mut b = v.as_bytes().to_vec();
+            b.push(0);
+            let lit = LitByteStr::new(&b, Span::call_site());
+            quote! { #lit.as_ptr() as *const ::core::ffi::c_char }
+        }
+        None => quote! {
+            ::core::concat!(::core::env!("CARGO_PKG_VERSION"), "\0").as_ptr()
+                as *const ::core::ffi::c_char
+        },
     };
 
     // Module init hook: wrapped so the host can call it at evaluation time
@@ -596,30 +632,53 @@ fn expand_module(
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn zq_module_register(
             __api: *mut ::zuqe_zapi::ffi::ZqApi,
-            __info: *mut ::zuqe_zapi::ffi::ZqModuleInfo,
-        ) {
-            assert!(!__api.is_null() && !__info.is_null());
-            unsafe { ::zuqe_zapi::__private::zapi_init(__api as *const _) };
-            // Stash the host-provided dylib path (see `zuqe_zapi::module_path`).
-            unsafe { ::zuqe_zapi::__private::path_init((*__info).path) };
+            __api_size: usize,
+            __path: *const ::core::ffi::c_char,
+        ) -> *const ::zuqe_zapi::ffi::ZqModuleInfo {
+            debug_assert!(!__api.is_null());
 
-            // Materialize the exports into a leaked slice that stays valid for
-            // the process lifetime (the library is dlopen'd once and kept alive
-            // by the host via `mem::forget`).
-            let __exports: ::std::vec::Vec<::zuqe_zapi::ffi::ZqFieldDef> = #exports_expr;
-            let __exports = ::std::boxed::Box::leak(__exports.into_boxed_slice());
+            // Refuse a table built from a different layout before dereferencing
+            // it. The host reports its size as an argument; null means "no
+            // descriptor", which the host reports as an incompatible table.
+            if __api_size != ::std::mem::size_of::<::zuqe_zapi::ffi::ZqApi>() {
+                return ::core::ptr::null();
+            }
 
             unsafe {
-                (*__info).name = #name_ptr;
-                (*__info).exports = __exports.as_ptr();
-                (*__info).exports_len = __exports.len();
-                (*__info).init = #init_expr;
-                (*__info).runtime_finalize = #runtime_finalize_expr;
-                (*__info).struct_size =
-                    ::std::mem::size_of::<::zuqe_zapi::__private::ZqModuleInfo>() as u32;
-                (*__info).version = ::zuqe_zapi::__private::ZQ_VERSION_PACKED;
-            }
+                ::zuqe_zapi::__private::zapi_init(__api as *const _);
+                // Stash the host-provided dylib path (see `zuqe_zapi::module_path`).
+                ::zuqe_zapi::__private::path_init(__path);
+            };
+
+            // The descriptor is owned by the extension and initialized once, so
+            // every later import of the same dylib returns the same one.
+            static __ZQ_MODULE_INFO: ::std::sync::OnceLock<
+                ::zuqe_zapi::ffi::ZqModuleInfo,
+            > = ::std::sync::OnceLock::new();
+
+            __ZQ_MODULE_INFO.get_or_init(|| {
+                // Materialize the exports into a leaked slice that stays valid
+                // for the process lifetime (the library is dlopen'd once and
+                // kept alive by the host).
+                let __exports: ::std::vec::Vec<::zuqe_zapi::ffi::ZqFieldDef> = #exports_expr;
+                let __exports = ::std::boxed::Box::leak(__exports.into_boxed_slice());
+
+                ::zuqe_zapi::ffi::ZqModuleInfo {
+                    version: ::zuqe_zapi::__private::ZQ_VERSION_PACKED,
+                    name: #name_ptr,
+                    module_version: #module_version_ptr,
+                    exports_len: __exports.len(),
+                    exports: __exports.as_ptr(),
+                    init: #init_expr,
+                    runtime_finalize: #runtime_finalize_expr,
+                }
+            }) as *const _
         }
+
+        // The entry point must match the signature the host resolves, defined
+        // once in `zuqe_zapi::ffi`.
+        #[doc(hidden)]
+        const _: ::zuqe_zapi::ffi::ZqModuleRegisterFn = zq_module_register;
     })
 }
 
