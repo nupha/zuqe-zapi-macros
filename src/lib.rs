@@ -629,6 +629,9 @@ fn expand_module(
         #func
         #init_tramp
 
+        // `no_mangle` requires a literal name, so the two contract symbols are
+        // spelled here as item names; the const block below asserts they match
+        // `zuqe_zapi::ffi::ZQ_MODULE_REGISTER_SYMBOL` / `ZQ_MODULE_ABI_SYMBOL`.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn zq_module_register(
             __api: *mut ::zuqe_zapi::ffi::ZqApi,
@@ -664,7 +667,6 @@ fn expand_module(
                 let __exports = ::std::boxed::Box::leak(__exports.into_boxed_slice());
 
                 ::zuqe_zapi::ffi::ZqModuleInfo {
-                    version: ::zuqe_zapi::__private::ZQ_VERSION_PACKED,
                     name: #name_ptr,
                     module_version: #module_version_ptr,
                     exports_len: __exports.len(),
@@ -679,6 +681,53 @@ fn expand_module(
         // once in `zuqe_zapi::ffi`.
         #[doc(hidden)]
         const _: ::zuqe_zapi::ffi::ZqModuleRegisterFn = zq_module_register;
+
+        // ABI marker: the packed zapi version this extension was built against
+        // (high 16 bits = ABI, low 16 = API). The host probes this before
+        // invoking `zq_module_register` and refuses extensions whose ABI falls
+        // outside its accepted window — including extensions that predate the
+        // marker and therefore carry the older entry signature, which must never
+        // be called through the new `(api, api_size, path)` shape. Named like the
+        // entry point: both are host-probed ABI contract symbols, not internals.
+        // The name must match `zuqe_zapi::ffi::ZQ_MODULE_ABI_SYMBOL`; `no_mangle`
+        // takes a literal, so it is repeated here.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn zq_module_abi() -> u32 {
+            ::zuqe_zapi::__private::ZQ_VERSION_PACKED
+        }
+
+        // The exported names above are literals; fail the build if either drifts
+        // from the contract constant the host resolves.
+        #[doc(hidden)]
+        const _: () = {
+            const fn __zq_symbol_eq(actual: &[u8], expected: &[u8]) -> bool {
+                if actual.len() != expected.len() {
+                    return false;
+                }
+                let mut i = 0;
+                while i < actual.len() {
+                    if actual[i] != expected[i] {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            assert!(
+                __zq_symbol_eq(
+                    ::zuqe_zapi::ffi::ZQ_MODULE_REGISTER_SYMBOL.as_bytes(),
+                    b"zq_module_register",
+                ),
+                "exported entry name must equal ZQ_MODULE_REGISTER_SYMBOL",
+            );
+            assert!(
+                __zq_symbol_eq(
+                    ::zuqe_zapi::ffi::ZQ_MODULE_ABI_SYMBOL.as_bytes(),
+                    b"zq_module_abi",
+                ),
+                "exported ABI marker name must equal ZQ_MODULE_ABI_SYMBOL",
+            );
+        };
     })
 }
 
