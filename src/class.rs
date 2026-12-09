@@ -224,38 +224,6 @@ pub(super) fn expand_class(
                     }
                 }
 
-                /// Returns the payload of a class instance.
-                #[deprecated(note = "use with_payload/with_payload_mut instead")]
-                pub unsafe fn payload<'a>(
-                    _ctx: ::zuqe_zapi::ZqCtx<'a>,
-                    val: ::zuqe_zapi::ZqValue<'a>,
-                ) -> Option<&'a #payload> {
-                    unsafe {
-                        let p = ::zuqe_zapi::__private::get_object_payload_ptr(val);
-                        if p.is_null() {
-                            None
-                        } else {
-                            Some(&*(p as *const #payload))
-                        }
-                    }
-                }
-
-                /// Returns the payload of a class instance, mutably.
-                #[deprecated(note = "use with_payload/with_payload_mut instead")]
-                pub unsafe fn payload_mut<'a>(
-                    _ctx: ::zuqe_zapi::ZqCtx<'a>,
-                    val: ::zuqe_zapi::ZqValue<'a>,
-                ) -> Option<&'a mut #payload> {
-                    unsafe {
-                        let p = ::zuqe_zapi::__private::get_object_payload_ptr(val);
-                        if p.is_null() {
-                            None
-                        } else {
-                            Some(&mut *(p as *mut #payload))
-                        }
-                    }
-                }
-
                 /// Detaches the payload of a class instance, returning it as an
                 /// owned `Box`. The instance keeps no payload afterwards (its
                 /// finalizer and GC trace see null), and the engine will no
