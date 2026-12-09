@@ -726,7 +726,43 @@ fn zq_method_entries(f: &ImplItemFn) -> syn::Result<Vec<MethodMeta>> {
                             lit: Lit::Str(s), ..
                         }) = &nv.value
                         {
-                            name = s.value();
+                            let raw = s.value();
+                            if raw.starts_with('[') || raw.ends_with(']') {
+                                let inner = raw
+                                    .strip_prefix('[')
+                                    .and_then(|v| v.strip_suffix(']'))
+                                    .ok_or_else(|| {
+                                        Error::new_spanned(
+                                            &nv.value,
+                                            "`name` symbol key must use the exact form `[Symbol.<name>]`, e.g. name = \"[Symbol.asyncIterator]\"",
+                                        )
+                                    })?;
+                                let Some(sym_name) = inner.strip_prefix("Symbol.") else {
+                                    return Err(Error::new_spanned(
+                                        &nv.value,
+                                        "`name` symbol key must use the exact form `[Symbol.<name>]`, e.g. name = \"[Symbol.asyncIterator]\"",
+                                    ));
+                                };
+                                if sym_name.is_empty()
+                                    || !sym_name
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                                    || sym_name.chars().next().is_some_and(|c| c.is_ascii_digit())
+                                {
+                                    return Err(Error::new_spanned(
+                                        &nv.value,
+                                        "`name` symbol key must be `[Symbol.<name>]` with a valid symbol name, e.g. name = \"[Symbol.asyncIterator]\"",
+                                    ));
+                                }
+                                name = format!("[Symbol.{sym_name}]");
+                            } else {
+                                name = raw;
+                            }
+                        } else {
+                            return Err(Error::new_spanned(
+                                &nv.value,
+                                "`name` must be a string literal",
+                            ));
                         }
                     }
                     Meta::NameValue(nv) if nv.path.is_ident("magic") => {
